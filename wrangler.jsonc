@@ -16,7 +16,7 @@
   ],
   "triggers": {
     "crons": [
-      "0 14 */3 * *"
+      "0 14 * * *"
     ]
   },
   "observability": {
@@ -27,7 +27,10 @@
       "enabled": true,
       "head_sampling_rate": 1,
       "persist": true,
-      "invocation_logs": true
+      // Off: invocation logs record request headers, including the replayable
+      // Cf-Access-Jwt-Assertion on admin routes. The Worker's own structured
+      // console.log events (no headers, no lead content) are still kept.
+      "invocation_logs": false
     },
     "traces": {
       "enabled": false,
@@ -41,12 +44,32 @@
       "binding": "ANALYTICS"
     }
   ],
+  // Per-location pre-filters only; authoritative budgets live in D1 (rate_limits).
+  // namespace_id is account-wide: 31xx is reserved for Portfolio so it cannot
+  // share counters with KIL (1001-1004), Driftless Horizons (11xx) or Arkham (21xx).
   "ratelimits": [
     {
       "name": "ANALYZE_LIMITER",
-      "namespace_id": "1001",
+      "namespace_id": "3101",
       "simple": {
         "limit": 3,
+        "period": 60
+      }
+    },
+    {
+      // Bounds Turnstile verification calls per IP before /contact touches D1.
+      "name": "CONTACT_LIMITER",
+      "namespace_id": "3103",
+      "simple": {
+        "limit": 5,
+        "period": 60
+      }
+    },
+    {
+      "name": "TRACK_LIMITER",
+      "namespace_id": "3102",
+      "simple": {
+        "limit": 30,
         "period": 60
       }
     }
@@ -54,7 +77,8 @@
   "d1_databases": [
     {
       "binding": "DB",
-      "database_id": "b52b665f-2dec-424d-a9bb-aa8ae0b299b8"
+      "database_id": "b52b665f-2dec-424d-a9bb-aa8ae0b299b8",
+      "migrations_dir": "migrations"
     }
   ]
 }

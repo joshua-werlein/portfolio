@@ -15,10 +15,29 @@ export { WORKER }
 export default function App() {
   const [theme, setTheme] = useState(() => localStorage.getItem('portfolio-theme') || 'dark')
   const [scrolled, setScrolled] = useState(false)
-  const [adminOpen, setAdminOpen] = useState(false)
+  // The Worker's /admin/login redirects back to /#admin after a Cloudflare Access sign-in.
+  const [adminOpen, setAdminOpen] = useState(() => window.location.hash === '#admin')
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const logoClickCount = useRef(0)
   const logoClickTimer = useRef(null)
+
+  // A popup Access sign-in (AdminPanel) lands on /#admin-signed-in: tell the tab that
+  // opened it to re-check its session (same-origin BroadcastChannel, carries no data),
+  // then close. If the window cannot close (for example it was opened by hand), show
+  // the panel here instead. Anyone can open this hash; it only triggers a session check.
+  useEffect(() => {
+    const hash = window.location.hash
+    if (hash !== '#admin' && hash !== '#admin-signed-in') return
+    history.replaceState(null, '', window.location.pathname + window.location.search)
+    if (hash !== '#admin-signed-in') return
+    try {
+      const channel = new BroadcastChannel('portfolio-admin')
+      channel.postMessage({ type: 'access-signed-in' })
+      channel.close()
+    } catch { /* unsupported: the opener re-checks on focus */ }
+    window.close()
+    setTimeout(() => { if (!window.closed) setAdminOpen(true) }, 300)
+  }, [])
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
