@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useRef, useCallback, useSyncExternalStore } from 'react'
+import { createLeadEditor } from '../lib/leadEditor'
  
 const STATUS_OPTIONS = ['new', 'contacted', 'interviewing', 'closed', 'archived']
 const STATUS_COLORS = {
@@ -9,120 +10,303 @@ const STATUS_COLORS = {
   archived:     { bg: 'rgba(100,100,120,0.1)', text: 'var(--text-3)',  border: 'var(--border)' },
 }
  
+// Must match the Worker's ADMIN_AUTH_MODE. Set VITE_ADMIN_AUTH=access in the Pages
+// build only when the Worker runs in Cloudflare Access mode; otherwise the shared key prompt is shown.
+const ACCESS_MODE = import.meta.env.VITE_ADMIN_AUTH === 'access'
+const SESSION_EXPIRED = 'Session expired — sign in again'
+const NOT_AUTHORIZED = 'This account is not authorized for admin access'
+const LOGIN_CHANNEL = 'portfolio-admin'
+const FOCUSABLE = 'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])'
+
+class SessionError extends Error {}
+// A valid Access identity that is not in ADMIN_EMAILS (Worker 403): signing in again will not help.
+class AccessDeniedError extends SessionError {}
+
+// D1 datetime('now') is "YYYY-MM-DD HH:MM:SS" in UTC; Safari cannot parse the space form.
+function formatLeadDate(value) {
+  const d = new Date(typeof value === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value) ? `${value.replace(' ', 'T')}Z` : value)
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleDateString()
+}
+
 export default function AdminPanel({ workerUrl, onClose }) {
   const [authed, setAuthed] = useState(false)
   const [password, setPassword] = useState('')
   const [authError, setAuthError] = useState(false)
   const [tab, setTab] = useState('leads')
- 
+
   // Leads state
   const [leads, setLeads] = useState([])
   const [leadsLoading, setLeadsLoading] = useState(false)
-  const [selectedLead, setSelectedLead] = useState(null)
-  const [noteText, setNoteText] = useState('')
-  const noteSaveTimer = useRef(null)
- 
+  const [nextCursor, setNextCursor] = useState(null)
+  const [actionError, setActionError] = useState(null)
+  const [loginNotice, setLoginNotice] = useState(null) // null | 'popup' | 'blocked'
+  const [closeWarning, setCloseWarning] = useState(false)
+
   // Analytics state
   const [analytics, setAnalytics] = useState(null)
   const [analyticsLoading, setAnalyticsLoading] = useState(false)
- 
+
   const adminKey = useRef('')
- 
+
+  // Admin requests carry the Cloudflare Access cookie (credentials) and, in
+  // shared-key mode, the key held only in memory for this panel session.
+  // redirect: 'manual' turns an expired Access session (a redirect to the login
+  // page) into an explicit error instead of an opaque cross-origin failure.
+  const adminFetch = useCallback(async (path, options = {}, key = adminKey.current) => {
+    const headers = { 'X-Requested-With': 'XMLHttpRequest', ...(options.headers || {}) }
+    if (key) headers['x-admin-key'] = key
+    let res
+    try {
+      res = await fetch(`${workerUrl}${path}`, {
+        ...options, headers, credentials: 'include', cache: 'no-store', redirect: 'manual',
+      })
+    } catch (err) {
+      // Review D-1: with "Bypass OPTIONS" on, Cloudflare Access answers an expired
+      // session (401 or login redirect) without CORS headers, so the browser reports a
+      // network TypeError instead of a status. In Access mode, treat that as a lost
+      // session: the panel offers sign-in and keeps unsaved notes for the retry. A real
+      // network outage looks the same; signing in again is harmless then. Aborts
+      // (AbortError) are not affected.
+      if (ACCESS_MODE && err?.name === 'TypeError') throw new SessionError(SESSION_EXPIRED)
+      throw err
+    }
+    if (res.type === 'opaqueredirect' || res.status === 401) throw new SessionError(SESSION_EXPIRED)
+    if (ACCESS_MODE && res.status === 403) throw new AccessDeniedError(NOT_AUTHORIZED)
+    return res
+  }, [workerUrl])
+
+  const signOut = useCallback((message) => {
+    adminKey.current = ''
+    setAuthed(false)
+    setAuthError(message)
+  }, [])
+
+  // The editor binds every detail response and notes save to the lead it was
+  // requested for (see src/lib/leadEditor.js). It calls the latest adminFetch via a ref.
+  const apiRef = useRef({ adminFetch, signOut })
+  useEffect(() => { apiRef.current = { adminFetch, signOut } }, [adminFetch, signOut])
+  const [editor] = useState(() => {
+    const call = async (path, options) => {
+      try {
+        const res = await apiRef.current.adminFetch(path, options)
+        if (!res.ok) throw new Error(`${res.status}`)
+        return res
+      } catch (err) {
+        if (err instanceof SessionError) apiRef.current.signOut(err.message)
+        throw err
+      }
+    }
+    return createLeadEditor({
+      fetchDetail: async (id, signal) => (await (await call(`/leads/${id}`, { signal })).json()).lead,
+      patchLead: async (id, fields) => {
+        await call(`/leads/${id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(fields),
+        })
+      },
+    })
+  })
+  const detail = useSyncExternalStore(editor.subscribe, editor.getState)
+  const selectedLead = detail.lead
+
+  // Flush typed notes and drop in-flight loads on sign-out and on close.
+  useEffect(() => { if (!authed) editor.dispose() }, [authed, editor])
+  useEffect(() => () => { editor.dispose() }, [editor])
+
+  // Cloudflare Access mode: an existing Access session signs the admin in without a key.
+  const probeSession = useCallback(async (isCancelled = () => false) => {
+    try {
+      const res = await adminFetch('/admin/session', {}, '')
+      if (!isCancelled() && res.ok) { setAuthError(false); setLoginNotice(null); setAuthed(true) }
+    } catch (err) {
+      if (!isCancelled() && err instanceof AccessDeniedError) setAuthError(err.message)
+    }
+  }, [adminFetch])
+
+  useEffect(() => {
+    if (!ACCESS_MODE) return
+    let cancelled = false
+    probeSession(() => cancelled)
+    return () => { cancelled = true }
+  }, [probeSession])
+
+  // Sign-in runs in a popup so this tab, and any unsaved notes held in memory,
+  // survive (review L-2). The popup lands on /#admin-signed-in, which announces
+  // completion on a same-origin BroadcastChannel; returning focus also re-checks.
+  useEffect(() => {
+    if (!ACCESS_MODE || authed) return
+    const recheck = () => { probeSession() }
+    let channel = null
+    try {
+      channel = new BroadcastChannel(LOGIN_CHANNEL)
+      channel.onmessage = (e) => { if (e.data?.type === 'access-signed-in') recheck() }
+    } catch { /* BroadcastChannel unavailable: the focus re-check still works */ }
+    window.addEventListener('focus', recheck)
+    return () => {
+      window.removeEventListener('focus', recheck)
+      channel?.close()
+    }
+  }, [authed, probeSession])
+
+  const accessLogin = () => {
+    const popup = window.open(`${workerUrl}/admin/login?popup=1`, 'portfolio-admin-login', 'popup,width=520,height=720')
+    if (popup) { setLoginNotice('popup'); return }
+    // Popup blocked. A same-tab sign-in reloads the page, which would drop unsaved notes.
+    if (editor.hasUnsaved()) { setLoginNotice('blocked'); return }
+    window.location.assign(`${workerUrl}/admin/login`)
+  }
+
+  const sameTabLogin = () => {
+    editor.discardUnsaved()
+    window.location.assign(`${workerUrl}/admin/login`)
+  }
+
+  // After signing in again (either mode), resend notes whose save failed.
+  useEffect(() => { if (authed) editor.retryUnsaved() }, [authed, editor])
+
+  // Warn before leaving the page while notes are unsaved (memory only, nothing is stored).
+  useEffect(() => {
+    const onBeforeUnload = (e) => {
+      if (!editor.hasUnsaved()) return
+      e.preventDefault()
+      e.returnValue = ''
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [editor])
+
   const handleLogin = async () => {
     if (!password.trim()) return
-    // Verify by attempting to fetch leads
     try {
-      const res = await fetch(`${workerUrl}/leads`, {
-        headers: { 'x-admin-key': password },
-      })
-      if (res.status === 401) { setAuthError(true); return }
-      if (!res.ok) throw new Error()
+      const res = await adminFetch('/admin/session', {}, password)
+      if (res.status === 429) { setAuthError('Too many attempts — try again later'); return }
+      if (!res.ok) { setAuthError('Admin unavailable'); return }
       adminKey.current = password
+      setPassword('')
+      setAuthError(false)
       setAuthed(true)
-      const data = await res.json()
-      setLeads(data.leads || [])
-    } catch {
-      setAuthError(true)
+    } catch (err) {
+      setAuthError(err instanceof SessionError ? 'Invalid key' : 'Admin unavailable')
     }
   }
- 
-  const fetchLeads = useCallback(async () => {
+
+  // Lead summaries, newest first, one bounded page at a time.
+  const fetchLeads = useCallback(async (cursor = null) => {
     setLeadsLoading(true)
     try {
-      const res = await fetch(`${workerUrl}/leads`, {
-        headers: { 'x-admin-key': adminKey.current },
-      })
+      const qs = cursor ? `?cursor=${encodeURIComponent(cursor)}` : ''
+      const res = await adminFetch(`/leads${qs}`)
+      if (!res.ok) throw new Error(`${res.status}`)
       const data = await res.json()
-      setLeads(data.leads || [])
-    } catch { /* silent */ }
+      setLeads(prev => (cursor ? [...prev, ...(data.leads || [])] : (data.leads || [])))
+      setNextCursor(data.next_cursor || null)
+    } catch (err) {
+      if (err instanceof SessionError) signOut(err.message)
+      else setActionError('Could not load leads')
+    }
     finally { setLeadsLoading(false) }
-  }, [workerUrl])
- 
+  }, [adminFetch, signOut])
+
   const fetchAnalytics = useCallback(async () => {
     setAnalyticsLoading(true)
     try {
-      const res = await fetch(`${workerUrl}/analytics`, {
-        headers: { 'x-admin-key': adminKey.current },
-      })
+      const res = await adminFetch('/analytics')
+      if (!res.ok) throw new Error(`${res.status}`)
       const data = await res.json()
       setAnalytics(data)
-    } catch { /* silent */ }
+    } catch (err) {
+      if (err instanceof SessionError) signOut(err.message)
+    }
     finally { setAnalyticsLoading(false) }
-  }, [workerUrl])
- 
+  }, [adminFetch, signOut])
+
   useEffect(() => {
     if (!authed) return
     if (tab === 'leads') fetchLeads()
     if (tab === 'analytics') fetchAnalytics()
   }, [authed, tab, fetchLeads, fetchAnalytics])
- 
-  // Auto-save notes after 1s pause
-  const handleNoteChange = (val) => {
-    setNoteText(val)
-    clearTimeout(noteSaveTimer.current)
-    noteSaveTimer.current = setTimeout(() => saveNote(val), 1000)
-  }
- 
-  const saveNote = async (note) => {
-    if (!selectedLead) return
-    try {
-      await fetch(`${workerUrl}/leads/${selectedLead.id}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-admin-key': adminKey.current,
-        },
-        body: JSON.stringify({ notes: note }),
-      })
-      setLeads(prev => prev.map(l => l.id === selectedLead.id ? { ...l, notes: note } : l))
-    } catch { /* silent */ }
-  }
- 
+
   const updateStatus = async (leadId, status) => {
+    setActionError(null)
     try {
-      await fetch(`${workerUrl}/leads/${leadId}`, {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-admin-key': adminKey.current,
-        },
-        body: JSON.stringify({ status }),
-      })
+      await editor.setStatus(leadId, status)
       setLeads(prev => prev.map(l => l.id === leadId ? { ...l, status } : l))
-      if (selectedLead?.id === leadId) setSelectedLead(prev => ({ ...prev, status }))
-    } catch { /* silent */ }
+    } catch {
+      setActionError(`Status for lead #${leadId} was not saved`)
+    }
   }
- 
+
+  // The list holds summaries only; the message and notes load per lead.
   const selectLead = (lead) => {
-    setSelectedLead(lead)
-    setNoteText(lead.notes || '')
+    setActionError(null)
+    editor.select(lead)
   }
  
+  // Every close path (Escape, backdrop, ✕, Cancel) first sends debounced notes and
+  // waits for in-flight saves. If any notes are still unsaved, the panel stays open
+  // and asks before discarding them.
+  const onCloseRef = useRef(onClose)
+  useEffect(() => { onCloseRef.current = onClose }, [onClose])
+  const requestClose = useCallback(async () => {
+    await editor.flush()
+    if (editor.hasUnsaved()) { setCloseWarning(true); return }
+    onCloseRef.current()
+  }, [editor])
+  const discardAndClose = () => {
+    editor.discardUnsaved()
+    setCloseWarning(false)
+    onCloseRef.current()
+  }
+
   // Close on backdrop click
   const handleBackdrop = (e) => {
-    if (e.target === e.currentTarget) onClose()
+    if (e.target === e.currentTarget) requestClose()
   }
- 
+
+  // Dialog keyboard support: focus moves into the panel and stays there (Tab and
+  // Shift+Tab wrap, focus that escapes is pulled back), Escape requests close, and
+  // focus returns to where it was when the panel closes.
+  const dialogRef = useRef(null)
+  const requestCloseRef = useRef(requestClose)
+  useEffect(() => { requestCloseRef.current = requestClose }, [requestClose])
+  useEffect(() => {
+    const previous = document.activeElement
+    if (!dialogRef.current?.contains(document.activeElement)) dialogRef.current?.focus()
+    const onKey = (e) => {
+      if (e.key === 'Escape') { requestCloseRef.current(); return }
+      if (e.key !== 'Tab') return
+      const root = dialogRef.current
+      if (!root) return
+      const items = [...root.querySelectorAll(FOCUSABLE)].filter(el => el.getClientRects().length > 0)
+      if (items.length === 0) { e.preventDefault(); root.focus(); return }
+      const first = items[0]
+      const last = items[items.length - 1]
+      const active = document.activeElement
+      if (!root.contains(active)) { e.preventDefault(); (e.shiftKey ? last : first).focus() }
+      else if (e.shiftKey && (active === first || active === root)) { e.preventDefault(); last.focus() }
+      else if (!e.shiftKey && active === last) { e.preventDefault(); first.focus() }
+    }
+    const onFocusIn = (e) => {
+      const root = dialogRef.current
+      if (root && !root.contains(e.target)) root.focus()
+    }
+    document.addEventListener('keydown', onKey)
+    document.addEventListener('focusin', onFocusIn)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      document.removeEventListener('focusin', onFocusIn)
+      if (previous instanceof HTMLElement && previous.isConnected) previous.focus()
+    }
+  }, [])
+
+  // Signing in or out swaps the dialog content; keep focus inside the dialog
+  // instead of losing it to <body> when the focused button disappears.
+  useEffect(() => {
+    const root = dialogRef.current
+    if (root && !root.contains(document.activeElement)) root.focus()
+  }, [authed])
+
   return (
     <div
       onClick={handleBackdrop}
@@ -138,7 +322,13 @@ export default function AdminPanel({ workerUrl, onClose }) {
         padding: 16,
       }}
     >
-      <div style={{
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Admin panel"
+        tabIndex={-1}
+        style={{
         background: 'var(--bg-2)',
         border: '1px solid var(--border-2)',
         borderRadius: 'var(--radius-lg)',
@@ -151,6 +341,22 @@ export default function AdminPanel({ workerUrl, onClose }) {
         boxShadow: 'var(--shadow-lg)',
       }}>
  
+        {closeWarning && (
+          <div role="alert" style={{ margin: 16, padding: '10px 12px', border: '1px solid var(--orange)', borderRadius: 'var(--radius)', color: 'var(--orange)', fontSize: '0.8rem', fontFamily: 'var(--font-mono)' }}>
+            <p style={{ marginBottom: 8 }}>
+              Notes for {detail.unsavedIds.length || 1} lead(s) are not saved. They are kept only in this tab
+              {authed ? '. Retry, or discard them and close.' : '. Sign in again to save them, or discard them and close.'}
+            </p>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button type="button" className="btn btn-outline" style={{ fontSize: '0.75rem', padding: '4px 10px' }} onClick={() => setCloseWarning(false)}>Keep open</button>
+              {authed && (
+                <button type="button" className="btn btn-ghost" style={{ fontSize: '0.75rem', padding: '4px 10px' }} onClick={() => { setCloseWarning(false); editor.retryUnsaved() }}>Retry saving</button>
+              )}
+              <button type="button" className="btn btn-ghost" style={{ fontSize: '0.75rem', padding: '4px 10px', color: 'var(--orange)' }} onClick={discardAndClose}>Discard and close</button>
+            </div>
+          </div>
+        )}
+
         {/* ── Login screen ── */}
         {!authed ? (
           <div style={{ padding: 32 }}>
@@ -160,15 +366,46 @@ export default function AdminPanel({ workerUrl, onClose }) {
                 Admin Access
               </h3>
               <p style={{ color: 'var(--text-3)', fontSize: '0.82rem', fontFamily: 'var(--font-mono)' }}>
-                Enter your admin key to continue
+                {ACCESS_MODE ? 'Sign in with your Cloudflare Access identity' : 'Enter your admin key to continue'}
               </p>
             </div>
+            {ACCESS_MODE ? (
+              <>
+                {authError && (
+                  <p role="alert" style={{ color: 'var(--orange)', fontSize: '0.78rem', marginBottom: 10, fontFamily: 'var(--font-mono)' }}>
+                    ⚠ {authError}
+                  </p>
+                )}
+                {detail.unsavedIds.length > 0 && (
+                  <p role="status" style={{ color: 'var(--text-2)', fontSize: '0.75rem', marginBottom: 10, fontFamily: 'var(--font-mono)' }}>
+                    Unsaved notes for {detail.unsavedIds.length} lead(s) are kept in this tab and will be saved after you sign in.
+                  </p>
+                )}
+                {loginNotice === 'popup' && (
+                  <p role="status" style={{ color: 'var(--text-2)', fontSize: '0.75rem', marginBottom: 10, fontFamily: 'var(--font-mono)' }}>
+                    Complete sign-in in the new window. This panel continues when you return.
+                  </p>
+                )}
+                {loginNotice === 'blocked' && (
+                  <div role="alert" style={{ color: 'var(--orange)', fontSize: '0.75rem', marginBottom: 10, fontFamily: 'var(--font-mono)' }}>
+                    <p style={{ marginBottom: 6 }}>The sign-in window was blocked. Allow pop-ups for this site and try again. Signing in from this tab reloads the page and loses unsaved notes.</p>
+                    <button type="button" className="btn btn-ghost" style={{ fontSize: '0.72rem', padding: '2px 8px' }} onClick={sameTabLogin}>Sign in here and discard unsaved notes</button>
+                  </div>
+                )}
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button type="button" className="btn btn-outline" style={{ flex: 1 }} onClick={requestClose}>Cancel</button>
+                  <button type="button" className="btn btn-primary" style={{ flex: 1 }} onClick={accessLogin}>Sign in →</button>
+                </div>
+              </>
+            ) : (<>
             <input
               type="password"
               value={password}
               onChange={e => { setPassword(e.target.value); setAuthError(false) }}
               onKeyDown={e => e.key === 'Enter' && handleLogin()}
               placeholder="Admin key"
+              aria-label="Admin key"
+              autoComplete="off"
               autoFocus
               style={{
                 width: '100%',
@@ -184,14 +421,20 @@ export default function AdminPanel({ workerUrl, onClose }) {
               }}
             />
             {authError && (
-              <p style={{ color: 'var(--orange)', fontSize: '0.78rem', marginBottom: 10, fontFamily: 'var(--font-mono)' }}>
-                ⚠ Invalid key
+              <p role="alert" style={{ color: 'var(--orange)', fontSize: '0.78rem', marginBottom: 10, fontFamily: 'var(--font-mono)' }}>
+                ⚠ {authError}
+              </p>
+            )}
+            {detail.unsavedIds.length > 0 && (
+              <p role="status" style={{ color: 'var(--text-2)', fontSize: '0.75rem', marginBottom: 10, fontFamily: 'var(--font-mono)' }}>
+                Unsaved notes for {detail.unsavedIds.length} lead(s) are kept in this tab and will be saved after you unlock.
               </p>
             )}
             <div style={{ display: 'flex', gap: 8 }}>
-              <button className="btn btn-outline" style={{ flex: 1 }} onClick={onClose}>Cancel</button>
-              <button className="btn btn-primary" style={{ flex: 1 }} onClick={handleLogin}>Unlock →</button>
+              <button type="button" className="btn btn-outline" style={{ flex: 1 }} onClick={requestClose}>Cancel</button>
+              <button type="button" className="btn btn-primary" style={{ flex: 1 }} onClick={handleLogin}>Unlock →</button>
             </div>
+            </>)}
           </div>
         ) : (
           <>
@@ -212,6 +455,8 @@ export default function AdminPanel({ workerUrl, onClose }) {
                   {['leads', 'analytics'].map(t => (
                     <button
                       key={t}
+                      type="button"
+                      aria-pressed={tab === t}
                       onClick={() => setTab(t)}
                       style={{
                         padding: '5px 14px',
@@ -231,7 +476,9 @@ export default function AdminPanel({ workerUrl, onClose }) {
                 </div>
               </div>
               <button
-                onClick={onClose}
+                type="button"
+                aria-label="Close admin panel"
+                onClick={requestClose}
                 style={{ background: 'none', border: 'none', color: 'var(--text-3)', fontSize: '1.2rem', cursor: 'pointer', padding: '4px 8px' }}
               >
                 ✕
@@ -245,13 +492,13 @@ export default function AdminPanel({ workerUrl, onClose }) {
                 <div style={{ borderRight: '1px solid var(--border)', overflowY: 'auto' }}>
                   <div style={{ padding: '10px 16px', borderBottom: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                     <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.7rem', color: 'var(--text-3)' }}>
-                      {leads.length} LEADS
+                      {leads.length}{nextCursor ? '+' : ''} LEADS
                     </span>
-                    <button className="btn btn-ghost" style={{ fontSize: '0.72rem', padding: '4px 10px' }} onClick={fetchLeads}>
+                    <button className="btn btn-ghost" style={{ fontSize: '0.72rem', padding: '4px 10px' }} onClick={() => fetchLeads()}>
                       ↻ Refresh
                     </button>
                   </div>
-                  {leadsLoading ? (
+                  {leadsLoading && leads.length === 0 ? (
                     <div style={{ padding: 24, textAlign: 'center', color: 'var(--text-3)', fontFamily: 'var(--font-mono)', fontSize: '0.8rem' }}>
                       Loading...
                     </div>
@@ -264,10 +511,18 @@ export default function AdminPanel({ workerUrl, onClose }) {
                       const sc = STATUS_COLORS[lead.status] || STATUS_COLORS.new
                       const isSelected = selectedLead?.id === lead.id
                       return (
-                        <div
+                        <button
+                          type="button"
                           key={lead.id}
+                          aria-current={isSelected ? 'true' : undefined}
                           onClick={() => selectLead(lead)}
                           style={{
+                            display: 'block',
+                            width: '100%',
+                            textAlign: 'left',
+                            font: 'inherit',
+                            color: 'inherit',
+                            border: 'none',
                             padding: '12px 16px',
                             borderBottom: '1px solid var(--border)',
                             cursor: 'pointer',
@@ -275,7 +530,7 @@ export default function AdminPanel({ workerUrl, onClose }) {
                             transition: 'background 0.15s',
                           }}
                         >
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 4 }}>
+                          <span style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: 4 }}>
                             <span style={{ fontWeight: 600, fontSize: '0.875rem' }}>{lead.name}</span>
                             <span style={{
                               fontSize: '0.65rem',
@@ -290,24 +545,42 @@ export default function AdminPanel({ workerUrl, onClose }) {
                             }}>
                               {lead.status || 'new'}
                             </span>
-                          </div>
-                          <div style={{ fontSize: '0.78rem', color: 'var(--text-3)', marginBottom: 2 }}>{lead.email}</div>
+                          </span>
+                          <span style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-3)', marginBottom: 2 }}>{lead.email}</span>
                           {lead.subject && (
-                            <div style={{ fontSize: '0.78rem', color: 'var(--text-2)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            <span style={{ display: 'block', fontSize: '0.78rem', color: 'var(--text-2)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                               {lead.subject}
-                            </div>
+                            </span>
                           )}
-                          <div style={{ fontSize: '0.7rem', color: 'var(--text-3)', marginTop: 4, fontFamily: 'var(--font-mono)' }}>
-                            {new Date(lead.created_at).toLocaleDateString()}
-                          </div>
-                        </div>
+                          <span style={{ display: 'block', fontSize: '0.7rem', color: 'var(--text-3)', marginTop: 4, fontFamily: 'var(--font-mono)' }}>
+                            {formatLeadDate(lead.created_at)}
+                          </span>
+                        </button>
                       )
                     })
+                  )}
+                  {nextCursor && (
+                    <div style={{ padding: 12, textAlign: 'center' }}>
+                      <button className="btn btn-ghost" style={{ fontSize: '0.72rem', padding: '4px 10px' }} disabled={leadsLoading} onClick={() => fetchLeads(nextCursor)}>
+                        {leadsLoading ? 'Loading...' : 'Load more'}
+                      </button>
+                    </div>
                   )}
                 </div>
  
                 {/* Lead detail */}
                 <div style={{ overflowY: 'auto', padding: '20px' }}>
+                  {(actionError || detail.backgroundError) && (
+                    <div role="alert" style={{ marginBottom: 16, padding: '8px 12px', border: '1px solid var(--orange)', borderRadius: 'var(--radius)', color: 'var(--orange)', fontSize: '0.78rem', fontFamily: 'var(--font-mono)', display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                      <span>⚠ {actionError || detail.backgroundError}</span>
+                      <span style={{ display: 'flex', gap: 4 }}>
+                        {detail.unsavedIds.length > 0 && (
+                          <button type="button" className="btn btn-ghost" style={{ fontSize: '0.7rem', padding: '0 6px' }} onClick={() => editor.retryUnsaved()}>Retry saving</button>
+                        )}
+                        <button type="button" aria-label="Dismiss message" className="btn btn-ghost" style={{ fontSize: '0.7rem', padding: '0 6px' }} onClick={() => { setActionError(null); editor.clearBackgroundError() }}>✕</button>
+                      </span>
+                    </div>
+                  )}
                   {!selectedLead ? (
                     <div style={{ textAlign: 'center', color: 'var(--text-3)', fontFamily: 'var(--font-mono)', fontSize: '0.8rem', marginTop: 40 }}>
                       Select a lead to view details
@@ -336,7 +609,10 @@ export default function AdminPanel({ workerUrl, onClose }) {
                             return (
                               <button
                                 key={s}
+                                type="button"
+                                aria-pressed={active}
                                 onClick={() => updateStatus(selectedLead.id, s)}
+                                disabled={detail.status !== 'ready'}
                                 style={{
                                   padding: '4px 12px',
                                   borderRadius: 100,
@@ -371,7 +647,12 @@ export default function AdminPanel({ workerUrl, onClose }) {
                           lineHeight: 1.65,
                           whiteSpace: 'pre-wrap',
                         }}>
-                          {selectedLead.message}
+                          {detail.status === 'loading' ? 'Loading...' : detail.status === 'error' ? (
+                            <span role="alert" style={{ color: 'var(--orange)' }}>
+                              {detail.error}{' '}
+                              <button className="btn btn-ghost" style={{ fontSize: '0.72rem', padding: '2px 8px' }} onClick={() => editor.retry()}>Retry</button>
+                            </span>
+                          ) : selectedLead.message}
                         </div>
                       </div>
  
@@ -379,13 +660,17 @@ export default function AdminPanel({ workerUrl, onClose }) {
                       <div>
                         <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.68rem', color: 'var(--text-3)', marginBottom: 8, letterSpacing: '0.08em', display: 'flex', justifyContent: 'space-between' }}>
                           <span>NOTES</span>
-                          <span style={{ color: 'var(--green)', fontSize: '0.62rem' }}>auto-saves</span>
+                          <span aria-live="polite" style={{ color: detail.saveState === 'error' ? 'var(--orange)' : 'var(--green)', fontSize: '0.62rem' }}>
+                            {{ pending: 'unsaved…', saving: 'saving…', saved: 'saved', error: 'not saved — kept in this tab, retrying after sign-in' }[detail.saveState] || 'auto-saves'}
+                          </span>
                         </div>
                         <textarea
-                          value={noteText}
-                          onChange={e => handleNoteChange(e.target.value)}
+                          value={detail.notes}
+                          onChange={e => editor.editNotes(e.target.value)}
                           placeholder="Add notes about this lead..."
+                          aria-label={`Notes for lead #${selectedLead.id}`}
                           rows={4}
+                          disabled={detail.status !== 'ready'}
                           style={{
                             width: '100%',
                             padding: '10px 14px',

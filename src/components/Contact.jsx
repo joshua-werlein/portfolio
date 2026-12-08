@@ -1,7 +1,23 @@
-import { useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { WORKER } from '../App'
+import TurnstileWidget from './TurnstileWidget'
  
 const INITIAL = { name: '', email: '', subject: '', message: '' }
+const DIRECT_EMAIL = 'jjwerlein@gmail.com'
+const RETRY_WAIT_MAX_SEC = 10 * 60 // longer waits re-enable the button and let the server answer again
+
+/** Seconds from a Retry-After header (delta-seconds only), bounded; null when absent. */
+function retryAfterSeconds(res) {
+  const n = Number(res.headers.get('Retry-After'))
+  return Number.isFinite(n) && n > 0 ? Math.ceil(n) : null
+}
+
+function waitText(sec) {
+  if (!sec) return 'in a few minutes'
+  if (sec < 90) return 'in about a minute'
+  if (sec < 3600) return `in about ${Math.ceil(sec / 60)} minutes`
+  return `in about ${Math.ceil(sec / 3600)} hour(s)`
+}
  
 const CONTACT_LINKS = [
   {
@@ -34,6 +50,32 @@ export default function Contact() {
   const [form, setForm] = useState(INITIAL)
   const [status, setStatus] = useState(null) // null | 'sending' | 'success' | 'error'
   const [errors, setErrors] = useState({})
+  const [failure, setFailure] = useState(null) // { message, attempt }
+  const [turnstileToken, setTurnstileToken] = useState(null)
+  const [turnstileFailed, setTurnstileFailed] = useState(false)
+  const [waitUntil, setWaitUntil] = useState(0)
+  const turnstileRef = useRef(null)
+  const attempts = useRef(0)
+
+  const onToken = useCallback(token => {
+    setTurnstileToken(token)
+    if (token) setTurnstileFailed(false)
+  }, [])
+  const onTurnstileFail = useCallback(() => setTurnstileFailed(true), [])
+
+  // Re-enable the button once the server's Retry-After has passed.
+  useEffect(() => {
+    if (!waitUntil) return
+    const t = setTimeout(() => setWaitUntil(0), Math.max(0, waitUntil - Date.now()))
+    return () => clearTimeout(t)
+  }, [waitUntil])
+
+  const fail = (message, waitSec = null) => {
+    attempts.current += 1
+    setFailure({ message, attempt: attempts.current })
+    setStatus('error')
+    if (waitSec) setWaitUntil(Date.now() + Math.min(waitSec, RETRY_WAIT_MAX_SEC) * 1000)
+  }
  
   const validate = () => {
     const e = {}
@@ -49,20 +91,43 @@ export default function Contact() {
     const e = validate()
     if (Object.keys(e).length > 0) { setErrors(e); return }
     setErrors({})
+    if (!turnstileToken) {
+      fail(turnstileFailed
+        ? 'The spam-protection check could not load (an ad or script blocker can cause this).'
+        : 'Please wait a moment for the spam-protection check to finish, then send again.')
+      return
+    }
     setStatus('sending')
+    setFailure(null)
     try {
       const res = await fetch(`${WORKER}/contact`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(form),
+        body: JSON.stringify({ ...form, turnstileToken }),
       })
-      if (!res.ok) throw new Error(`${res.status}`)
-      setStatus('success')
-      setForm(INITIAL)
+      if (res.ok) {
+        setTurnstileToken(null)
+        setStatus('success')
+        setForm(INITIAL)
+        return
+      }
+      const wait = retryAfterSeconds(res)
+      if (res.status === 429) fail(`Too many messages are being sent right now. Please try again ${waitText(wait)}.`, wait)
+      else if (res.status === 503) fail(`Messages are temporarily unavailable. Please try again ${waitText(wait)}.`, wait)
+      else if (res.status === 403) fail('The spam-protection check failed. Please try sending again.')
+      else if (res.status === 400) {
+        const data = await res.json().catch(() => null)
+        fail(typeof data?.error === 'string' ? `${data.error}.` : 'Please check the form and try again.')
+      } else fail('Something went wrong. Please try again.')
     } catch {
-      setStatus('error')
+      fail('Could not reach the server. Check your connection and try again.')
+    } finally {
+      // Tokens are single-use: always get a fresh one for the next attempt.
+      turnstileRef.current?.reset()
     }
   }
+
+  const waiting = waitUntil > Date.now()
  
   const set = (field) => (e) => {
     setForm(f => ({ ...f, [field]: e.target.value }))
@@ -219,24 +284,30 @@ export default function Contact() {
                   error={errors.message}
                 />
  
-                {status === 'error' && (
-                  <div style={{
-                    padding: '10px 14px',
-                    background: 'rgba(255,107,53,0.1)',
-                    border: '1px solid rgba(255,107,53,0.25)',
-                    borderRadius: 'var(--radius)',
-                    color: 'var(--orange)',
-                    fontSize: '0.82rem',
-                  }}>
-                    ⚠ Something went wrong. Please try again or email me directly.
-                  </div>
-                )}
+                <TurnstileWidget ref={turnstileRef} action="contact" onToken={onToken} onFail={onTurnstileFail} />
+
+                {/* Keyed by attempt so a repeated error is announced again. */}
+                <div role="alert" key={failure?.attempt ?? 0}>
+                  {status === 'error' && failure && (
+                    <div style={{
+                      padding: '10px 14px',
+                      background: 'rgba(255,107,53,0.1)',
+                      border: '1px solid rgba(255,107,53,0.25)',
+                      borderRadius: 'var(--radius)',
+                      color: 'var(--orange)',
+                      fontSize: '0.82rem',
+                    }}>
+                      ⚠ {failure.message} Your message is still here. You can also email me directly at{' '}
+                      <a href={`mailto:${DIRECT_EMAIL}`} style={{ color: 'inherit', textDecoration: 'underline' }}>{DIRECT_EMAIL}</a>.
+                    </div>
+                  )}
+                </div>
  
                 <button
                   type="submit"
                   className="btn btn-primary"
                   style={{ width: '100%', justifyContent: 'center', padding: '12px', fontSize: '0.9rem' }}
-                  disabled={status === 'sending'}
+                  disabled={status === 'sending' || waiting}
                 >
                   {status === 'sending' ? (
                     <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>

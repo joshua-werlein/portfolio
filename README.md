@@ -38,8 +38,8 @@ A React portfolio for five client platforms and one published Android app. The s
 | Layer | Responsibility |
 | :--- | :--- |
 | [React and Vite](vite.config.js) | Builds the portfolio and standalone HTML resume as separate entry points. The public PDF and [llms.txt](public/llms.txt) ship as static assets. |
-| [Cloudflare API Worker](portfolio-worker.js) | Handles Job Fit, contact submissions, event tracking, and protected administration. |
-| D1 and KV | D1 stores contact leads, statuses, and notes. KV stores site, resume, and project interaction counters. |
+| [Cloudflare API Worker](portfolio-worker.js) | Handles Job Fit, contact submissions, event tracking, and protected administration. Job Fit and contact require Turnstile, request bodies are byte-capped before parsing, abuse budgets fail closed, and admin access uses Cloudflare Access or a long shared key ([security helpers](worker/security.js), [Access verification](worker/access.js)). |
+| D1 and KV | D1 stores contact leads, statuses, and notes, plus short-lived abuse-budget counters ([migrations](migrations/)). KV stores site, resume, and project interaction counters. |
 
 <details>
 <summary><strong>Job Fit, contact, and analytics flows</strong></summary>
@@ -56,7 +56,9 @@ A React portfolio for five client platforms and one published Android app. The s
 npm ci
 npm run dev
 npm run lint
+npm test               # Worker regression tests (Node 24 built-in runner)
 npm run build
+npm run worker:dry-run # bundle the Worker without deploying
 ```
 
 Vite writes the static site to `dist/`. The API base URL is defined in [App.jsx](src/App.jsx). Use mock or development bindings when testing data writes and email. The API Worker has a separate [Wrangler configuration](wrangler.jsonc) and release from the static portfolio.
